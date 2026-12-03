@@ -1,6 +1,7 @@
 import path from 'node:path'
 import { performance } from 'perf_hooks'
 import { fileURLToPath } from 'url'
+import { setTimeout as delay } from 'node:timers/promises'
 import {
 	getApps,
 	getAppDisplayName,
@@ -13,6 +14,45 @@ import pLimit from 'p-limit'
 const { prompt } = enquirer
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
+
+async function rendererIsReady() {
+	const response = await fetch('http://localhost:7787/healthcheck', {
+		signal: AbortSignal.timeout(1000),
+	}).catch(() => null)
+	return response?.ok ?? false
+}
+
+async function withRenderer(run) {
+	if (await rendererIsReady()) return run()
+
+	const renderer = execa(
+		'./node_modules/.bin/react-router',
+		['dev', '--clearScreen=false', '--strictPort'],
+		{
+			cwd: path.join(__dirname, 'epic-me'),
+			reject: false,
+			stderr: 'inherit',
+			stdout: 'inherit',
+		},
+	)
+	const exited = renderer.then(({ exitCode }) => {
+		throw new Error(`MCP UI renderer exited before it was ready (${exitCode})`)
+	})
+
+	try {
+		const deadline = performance.now() + 30_000
+		while (!(await Promise.race([rendererIsReady(), exited]))) {
+			if (performance.now() >= deadline) {
+				throw new Error('Timed out waiting for the MCP UI renderer')
+			}
+			await delay(100)
+		}
+		return await run()
+	} finally {
+		renderer.kill()
+		await renderer
+	}
+}
 
 function captureOutput() {
 	const output = []
@@ -145,6 +185,10 @@ async function main() {
 		return
 	}
 
+	await withRenderer(() => runSelectedApps(selectedApps, additionalArgs))
+}
+
+async function runSelectedApps(selectedApps, additionalArgs) {
 	if (selectedApps.length === 1) {
 		const app = selectedApps[0]
 		console.log(`🚀 Running tests for ${app.relativePath}\n\n`)
@@ -167,7 +211,7 @@ async function main() {
 			console.error(
 				`❌ Tests failed for ${app.relativePath} (${duration.toFixed(2)}s)`,
 			)
-			process.exit(1)
+			process.exitCode = 1
 		}
 	} else {
 		const limit = pLimit(1)
@@ -270,7 +314,7 @@ async function main() {
 		printTestSummary(results)
 
 		if (hasFailures) {
-			process.exit(1)
+			process.exitCode = 1
 		}
 	}
 }
